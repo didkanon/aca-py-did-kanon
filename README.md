@@ -14,7 +14,7 @@ The plugin entry point (`did_kanon`) loads `did_kanon.v2_0` only. `did_kanon.v1_
 | `did_kanon.v2_0.config` | `{chain_id, rpc_urls, resolver_registry, vdr}` plus signer settings |
 | `did_kanon.v2_0.contracts` | ABIs, RPC failover, chain id check, resolver registry to VDR registries lookup |
 | `did_kanon.v2_0.keys` | signing keys: one shared operator key, or one key per tenant in AWS Secrets Manager or Azure Key Vault |
-| `did_kanon.v2_0.did` | `KanonDIDResolver` (doc plus `kanon` metadata) and the org DID registrar |
+| `did_kanon.v2_0.did` | `KanonDIDResolver` (doc plus `kanon` metadata, read at one block) and the org DID registrar |
 | `did_kanon.v2_0.anoncreds.registry` | `BaseAnonCredsResolver` and `BaseAnonCredsRegistrar` for schemas and cred defs |
 | `did_kanon.v2_0.anoncreds.verifier` | VER-001 and VER-002 checks on every AnonCreds presentation |
 | `did_kanon.v2_0.revocation` | KNR-2 revocation: Poseidon, encoding, leaf records, issuance capture, batcher, VER-002 |
@@ -66,7 +66,7 @@ The same settings can come from `KANON_CHAIN_ID`, `KANON_RPC_URLS` (comma separa
 - With several `rpc_urls` every call tries them in order. One that fails, or whose head is more than 30 s old, goes to the back for 30 s, so a recovered primary is used again. Each request gives up after `rpc_timeout_seconds` (default 10) and is never retried on the same endpoint, so a hung endpoint costs one timeout before the next one is tried.
 - The Azure key backend needs the Key Vault secret permissions Get, List and Set (or the "Key Vault Secrets Officer" role). AWS needs `GetSecretValue`, `DescribeSecret`, `CreateSecret`, `PutSecretValue` and `TagResource`. An error while checking whether a tenant has a key fails `POST /key`, it never creates a second key over the first.
 
-- Registry addresses are never configured. They come from `resolver registry -> infoOf(vdr) -> registries()` and are cached for at most 60 seconds. A config that carries an address book or registry address fails at startup.
+- Registry addresses are never configured. They come from `resolver registry -> infoOf(vdr) -> registries()` and are cached for at most 60 seconds. A plugin config that carries an address book or registry address fails at startup. The v1 variables `KANON_ADDRESS_BOOK`, `KANON_DEPLOYMENT_FILE` and `KANON_REGISTRIES` are ignored with a warning, and so are `KANON_OPERATOR_KEY` and `KANON_ORG_ID` with the `aws` or `azure` key backend.
 - Without a key the plugin is read only.
 - One org is one district. Its schools share the district DID and its signing key. The chain allows one org per address, so each tenant maps to exactly one org and a district runs as one tenant.
 - The env backend is single tenant only. A multitenant agent (`multitenant.enabled`) with `key_backend: env` and an `operator_key` fails at startup, since every tenant would sign as the same org. Use `aws` or `azure`, or drop `operator_key` for read only mode.
@@ -74,7 +74,7 @@ The same settings can come from `KANON_CHAIN_ID`, `KANON_RPC_URLS` (comma separa
 - The issuer of every write is the signer's org. A schema or cred def whose `issuerId` is another DID is rejected.
 - Each schema and cred def registration draws a new uuid. When its receipt is lost, the plugin reads the receipt once more and returns the id if the tx was mined. Otherwise the error names the id and the tx hash: check that tx before retrying, since a retry registers a second object. An orphan left on chain can be retired through governance with `setSchemaStatus` or `setCredDefStatus`.
 - Governed schemas, orgs, grants and every status change, DID status included, go through VDR governance proposals. The plugin has no routes for them.
-- A new org DID is `PENDING` until VDR governance approves it with `setDidStatus` (while the VDR setting `didApprovalRequired` is on, the default). `POST /did` reports `did_status`. The org admin can update the document (`PUT /did`) and rotate the DID key (`POST /did/rotate-key`) while the DID is `PENDING` or `APPROVED`. There is no deactivate: ask VDR governance to archive or revoke the DID. A cred def needs the DID `APPROVED`.
+- A new org DID is `PENDING` until VDR governance approves it with `setDidStatus` (while the VDR setting `didApprovalRequired` is on, the default). `POST /did` reports `did_status`. The org admin can update the document (`PUT /did`), set `alsoKnownAs` (`PUT /did/also-known-as`) and rotate the DID key (`POST /did/rotate-key`) while the DID is `PENDING` or `APPROVED`. There is no deactivate: ask VDR governance to archive or revoke the DID. A cred def needs the DID `APPROVED`.
 - Revocation is KNR-2 (`contracts/docs/v2/REVOCATION.md`), not native AnonCreds. No rev reg defs, status lists or tails files.
 
 ## Admin routes
@@ -86,7 +86,8 @@ All under `/did-kanon/v2`, tenant authenticated.
 | `GET /config` | settings without secrets |
 | `GET /key`, `POST /key` | signing address, create or import a per tenant key. Importing a different key over an existing one returns 409 `keyExists` unless the body sets `replace: true`. Importing the key the tenant already holds returns its address |
 | `GET /org` | the signer's org from the chain |
-| `POST /did`, `PUT /did` | register the org DID (`PENDING`), update its document (org admin). `PUT /did` keeps `#key-1` on the key the wallet signs as the DID with, a document that changes it is refused |
+| `POST /did`, `PUT /did` | register the org DID (`PENDING`), update its document (org admin). `PUT /did` keeps `#key-1` on the key the wallet signs as the DID with, a document that changes it is refused. A document with a member the chain cannot store (an unknown field, another `id`, `controller` or `@context`, `alsoKnownAs`) or a `serviceEndpoint` that is not an absolute RFC 3986 URI is refused with 400 `writeRejected` |
+| `PUT /did/also-known-as` | `{also_known_as: [uri, ...]}` replaces the whole `alsoKnownAs` list of the org DID (org admin), `[]` clears it. At most 16 absolute URIs of 1 to 512 bytes, no duplicates. Every call is a new document version. `PUT /did` and `POST /did/rotate-key` leave the list alone. The list proves nothing alone: treat a `did:web` and a `did:kanon` as the same organization only when each document lists the other |
 | `POST /did/rotate-key` | DID-level key rotation (org admin): a new Ed25519 wallet key becomes `#key-1` on chain, then the wallet DID record and its `#key-1` kid move to it. Returns `{did, did_status, tx_hash, block_number, did_document, verkey}` with the new `verkey`. A retry after a lost receipt or a crash reuses the same new key and finishes the wallet step. Peers that cached the old key must resolve the DID again |
 | `POST /did/key-pq` | add the ML-DSA-44 `#key-pq` to the org DID, or replace it with a new key (org admin), see "key-pq" below. Returns `{did, did_status, tx_hash, block_number, did_document}` |
 | `POST /org/members`, `DELETE /org/members/{address}` | invite or remove a member (org admin) |
