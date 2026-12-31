@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from acapy_agent.core.profile import Profile
@@ -17,6 +17,8 @@ from did_kanon.v2_0.converters import (
     VM_TYPES,
     DidDocumentError,
     build_did_document,
+    check_also_known_as,
+    check_also_known_as_count,
     did_document_to_struct,
     multibase_b58,
 )
@@ -44,6 +46,8 @@ class DidWriteResult:
     did_document: dict[str, Any]
     did_status: str
     verkey: Optional[str] = None
+    added: Optional[list[str]] = None
+    removed: Optional[list[str]] = None
 
     def serialize(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -55,6 +59,10 @@ class DidWriteResult:
         }
         if self.verkey:
             out["verkey"] = self.verkey
+        if self.added is not None:
+            out["added"] = self.added
+        if self.removed is not None:
+            out["removed"] = self.removed
         return out
 
 
@@ -119,18 +127,19 @@ def _primary_verkey(document: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _with_primary_key(document: dict[str, Any], verkey: str) -> dict[str, Any]:
-    out = dict(document)
-    vms = [dict(vm) for vm in document.get("verificationMethod", [])]
-    primary = [vm for vm in vms if str(vm.get("id", "")).endswith(f"#{PRIMARY_KEY_FRAGMENT}")]
-    if not primary:
-        raise KanonWriteRejected(f"the DID document on chain has no #{PRIMARY_KEY_FRAGMENT} to rotate")
-    for vm in primary:
-        vm.pop("publicKeyBase58", None)
-        vm["type"] = "Ed25519VerificationKey2020"
-        vm["publicKeyMultibase"] = multibase_b58(_ED25519_MULTICODEC, b58_to_bytes(verkey))
-    out["verificationMethod"] = vms
-    return out
+def _with_primary_key(doc: Any, old: str, new: str) -> tuple[Any, ...]:
+    """Swaps #key-1 in the chain struct, so a rotation never fails on, or changes, an entry another client wrote."""
+    held, primary = (
+        (fragment_to_bytes32(PRIMARY_KEY_FRAGMENT), VM_TYPES.index("Ed25519VerificationKey2020"), b58_to_bytes(verkey))
+        for verkey in (old, new)
+    )
+    vms = [(bytes(vm.id), int(vm.vmType), bytes(vm.publicKey)) for vm in doc.verificationMethods]
+    # This struct can be newer than the document the caller checked.
+    if held not in vms:
+        raise KanonWriteRejected(f"#{PRIMARY_KEY_FRAGMENT} on chain changed during the rotation, it cannot be rotated here")
+    vms = [primary if vm == held else vm for vm in vms]
+    relationships = [[bytes(ref) for ref in getattr(doc, chain_key)] for chain_key, _w3c_key in RELATIONSHIPS]
+    return (vms, *relationships, [(bytes(s.id), s.serviceType, s.endpoint) for s in doc.services])
 
 
 async def _bind_primary_kid(wallet: BaseWallet, did: str, verkey: str) -> None:
@@ -306,10 +315,62 @@ class KanonOrgDidRegistrar:
                 struct = _to_struct(did, document)
             else:
                 await self._check_primary_key(profile, did, document)
+                if "alsoKnownAs" in document:
+                    if document["alsoKnownAs"] != await self._also_known_as(did):
+                        raise KanonWriteRejected(
+                            "alsoKnownAs is not the list on chain, change it with POST /did-kanon/v2/did/also-known-as"
+                        )
+                    document = {k: v for k, v in document.items() if k != "alsoKnownAs"}
                 struct = _to_struct(did, document)
                 _refuse_pq_key_relationships(struct)
             tx = await self._service.client.update_did(signer, struct)
             return await self._result(did, tx)
+
+    async def set_also_known_as(self, profile: Profile, uris: Any) -> DidWriteResult:
+        try:
+            checked = check_also_known_as(uris)
+        except DidDocumentError as err:
+            raise KanonWriteRejected(str(err)) from err
+        signer = await self._service.signer(profile)
+        did = signer.org_did
+        async with _did_write_lock(did):
+            tx = await self._service.client.set_also_known_as(signer, checked)
+            return await self._result(did, tx)
+
+    async def change_also_known_as(self, profile: Profile, add: Any, remove: Any) -> DidWriteResult:
+        """Entries the caller does not name stay as they are, also those that are not DIDs."""
+        if not isinstance(remove, list) or not all(isinstance(entry, str) for entry in remove):
+            raise KanonWriteRejected("remove must be a list of strings")
+        try:
+            check_also_known_as(add, "add")
+        except DidDocumentError as err:
+            raise KanonWriteRejected(str(err)) from err
+        if not add and not remove:
+            raise KanonWriteRejected("pass at least one entry in add or remove")
+        both = [entry for entry in add if entry in remove]
+        if both:
+            raise KanonWriteRejected(f"add and remove both name {', '.join(both)}")
+        signer = await self._service.signer(profile)
+        did = signer.org_did
+        async with _did_write_lock(did):
+            resolved = await self._service.client.resolve_did(did)
+            current = resolved.value.get("alsoKnownAs", [])
+            added = [entry for entry in add if entry not in current]
+            removed = [entry for entry in current if entry in remove]
+            if not added and not removed:
+                status = resolved.metadata["kanon"]["didStatus"]
+                return DidWriteResult(did, None, None, resolved.value, status, added=[], removed=[])
+            wanted = [entry for entry in current if entry not in remove] + added
+            try:
+                check_also_known_as_count(wanted)
+            except DidDocumentError as err:
+                raise KanonWriteRejected(str(err)) from err
+            tx = await self._service.client.set_also_known_as(signer, wanted)
+            return replace(await self._result(did, tx), added=added, removed=removed)
+
+    async def _also_known_as(self, did: str) -> list[str]:
+        links: list[str] = (await self._service.client.resolve_did(did)).value.get("alsoKnownAs", [])
+        return links
 
     async def _check_primary_key(self, profile: Profile, did: str, document: dict[str, Any]) -> None:
         """A document PUT must keep #key-1 on the key the wallet signs as the DID with. Rotation creates the
@@ -359,8 +420,8 @@ class KanonOrgDidRegistrar:
                 if pending is None:
                     pending = (await wallet.create_key(ED25519)).verkey
                     await wallet.replace_local_did_metadata(did, {**local.metadata, NEXT_VERKEY: pending})
-            document = {k: v for k, v in _with_primary_key(resolved.value, pending).items() if k not in ("@context", "id", "controller")}
-            tx = await self._service.client.update_did(signer, _to_struct(did, document))
+            current = await self._service.client.get_did_record(did)
+            tx = await self._service.client.update_did(signer, _with_primary_key(current.doc, local.verkey, pending))
             async with profile.session() as session:
                 await _finish_rotation(session.inject(BaseWallet), did, pending)
             return await self._result(did, tx, pending)
