@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -9,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 from web3 import Web3
 
 from did_kanon.v2_0.identifiers import build_org_did, is_uuid_v4, is_valid_vdr_name
+
+LOGGER = logging.getLogger(__name__)
 
 KeyBackend = Literal["env", "aws", "azure"]
 Ver001Mode = Literal["reject", "warn"]
@@ -34,7 +37,10 @@ _FORBIDDEN_SETTINGS = (
     "revocation_registry",
     "vdr_info",
 )
-_FORBIDDEN_ENV = ("KANON_ADDRESS_BOOK", "KANON_DEPLOYMENT_FILE", "KANON_REGISTRIES")
+# A v1 deployment still sets these. v2 has no use for them.
+_V1_ENV = ("KANON_ADDRESS_BOOK", "KANON_DEPLOYMENT_FILE", "KANON_REGISTRIES")
+# Only the env key backend reads these. With a key store each tenant has its own key, and its org comes from the chain.
+_SINGLE_TENANT_ENV = ("KANON_OPERATOR_KEY", "KANON_ORG_ID")
 
 
 class KanonConfigError(ValueError):
@@ -65,13 +71,19 @@ class KanonV2Config:
     batch_interval_s: int = 5
     allow_insecure_rpc: bool = False
     pq_key: bool = False
+    explorer_url: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.chain_id, int) or isinstance(self.chain_id, bool) or self.chain_id <= 0:
             raise KanonConfigError("chain_id must be a positive integer")
         if not self.rpc_urls:
             raise KanonConfigError("rpc_urls must list at least one RPC URL")
-        for name, urls in (("rpc_urls", self.rpc_urls), ("rpc_write_urls", self.rpc_write_urls)):
+        explorer = (self.explorer_url,) if self.explorer_url else ()
+        for name, urls in (
+            ("rpc_urls", self.rpc_urls),
+            ("rpc_write_urls", self.rpc_write_urls),
+            ("explorer_url", explorer),
+        ):
             for url in urls:
                 parts = urlsplit(url)
                 if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -142,6 +154,7 @@ class KanonV2Config:
             "ver001": self.ver001,
             "allow_insecure_rpc": self.allow_insecure_rpc,
             "pq_key": self.pq_key,
+            "explorer_url": redact_url(self.explorer_url) if self.explorer_url else None,
         }
 
     @property
@@ -179,16 +192,18 @@ class KanonV2Config:
             batch_interval_s=_int(settings.get("batch_interval_s", 5), "batch_interval_s"),
             allow_insecure_rpc=_bool(settings.get("allow_insecure_rpc"), "allow_insecure_rpc"),
             pq_key=_bool(settings.get("pq_key"), "pq_key"),
+            explorer_url=_optional_str(settings.get("explorer_url")),
         )
 
     @classmethod
     def from_environment(cls, env: Optional[Mapping[str, str]] = None) -> "KanonV2Config":
         e = os.environ if env is None else env
-        forbidden = [k for k in _FORBIDDEN_ENV if e.get(k)]
-        if forbidden:
-            raise KanonConfigError(
-                f"registry addresses are read from the resolver registry, unset: {', '.join(forbidden)}"
-            )
+        key_store = (e.get("KANON_KEY_BACKEND") or "").strip().lower() in ("aws", "azure")
+        unused = _V1_ENV + (_SINGLE_TENANT_ENV if key_store else ())
+        ignored = [k for k in unused if e.get(k)]
+        if ignored:
+            LOGGER.warning("did:kanon v2: ignoring %s, v2 does not use them here", ", ".join(ignored))
+            e = {k: v for k, v in e.items() if k not in ignored}
         return cls.from_settings(
             {
                 "chain_id": e.get("KANON_CHAIN_ID"),
@@ -213,6 +228,7 @@ class KanonV2Config:
                 "batch_interval_s": e.get("KANON_BATCH_INTERVAL_S") or 5,
                 "allow_insecure_rpc": e.get("KANON_ALLOW_INSECURE_RPC"),
                 "pq_key": e.get("KANON_PQ_KEY"),
+                "explorer_url": e.get("KANON_EXPLORER_URL"),
             }
         )
 
